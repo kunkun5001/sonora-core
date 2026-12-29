@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use music::connect::{QueuedTrack, Repeat, Shuffle};
+use music::connect::{LocalHandoff, QueuedTrack, Repeat, Shuffle};
 use music::{ArtistRef, ItemId, ReleaseDate, Track, TrackId, TrackMeta, picture, stations};
 use serde::{Deserialize, Serialize};
 
@@ -556,6 +556,7 @@ fn unknown<O>(upcoming: &mut VecDeque<Entry<O>>, source: &[Entry<O>]) -> Vec<Ent
 /// `source` keeps only the original collection order for reset and unshuffle. Every edit that
 /// changes the order moves [`Order::revision`] on, which is how an owner learns to redraw and
 /// save.
+#[derive(Clone)]
 pub struct Order<O> {
     past: Vec<Entry<O>>,
     current: Option<Entry<O>>,
@@ -838,6 +839,15 @@ impl<O: Provenance> Order<O> {
         self.revision
     }
 
+    /// Puts back an order taken earlier with `clone`, as a mix preview does
+    /// when it hands the queue back. The revision moves past wherever the
+    /// order in between took it, so nothing that keyed on a revision reads
+    /// the restored order as one it has already seen.
+    pub fn restore(&mut self, mut saved: Self) {
+        saved.revision = self.revision.wrapping_add(1);
+        *self = saved;
+    }
+
     pub fn past(&self) -> impl ExactSizeIterator<Item = &Track> {
         self.past.iter().map(|entry| entry.track.as_ref())
     }
@@ -872,7 +882,7 @@ impl<O: Provenance> Order<O> {
     }
 
     /// The upcoming play order reported to other clients, the suggestions with it, so another
-    /// device shows what plays on here once the collection runs out. Local files stay out.
+    /// device shows what plays on here once the collection runs out.
     pub fn connect_upcoming(&self) -> impl Iterator<Item = QueuedTrack> + '_ {
         self.upcoming.iter().filter_map(connect_entry)
     }
@@ -905,6 +915,29 @@ impl<O: Provenance> Order<O> {
         self.source
             .iter()
             .position(|entry| entry.uid == current.uid)
+    }
+
+    /// Why the current track is in the order, or `None` while nothing plays.
+    pub fn current_kind(&self) -> Option<QueueKind> {
+        self.current.as_ref().map(|entry| entry.kind)
+    }
+
+    /// The next track in play order with where it was queued from and why, which
+    /// is what a join into it is judged by.
+    pub fn next_entry(&self) -> Option<(&Track, Option<&O>, QueueKind)> {
+        self.upcoming
+            .front()
+            .map(|entry| (entry.track.as_ref(), entry.origin.as_ref(), entry.kind))
+    }
+
+    /// The first playable track of the order with where it was queued from and
+    /// why: what a repeat-all wrap joins into once nothing is left ahead.
+    pub fn first_entry(&self) -> Option<(&Track, Option<&O>, QueueKind)> {
+        self.past
+            .iter()
+            .chain(self.current.iter())
+            .find(|entry| entry.track.playable)
+            .map(|entry| (entry.track.as_ref(), entry.origin.as_ref(), entry.kind))
     }
 
     /// The full upcoming play order, including recommendations.
@@ -1817,22 +1850,37 @@ fn queue_uid() -> String {
     format!("sonora-{:016x}", fastrand::u64(..))
 }
 
-/// Excludes local files and stations from the provider's queue report while retaining
-/// occurrence identities.
+/// The queue report's view of one occurrence, retaining its identity. A local file is
+/// reported with what another Sonora needs to take it over; a station stays out, since
+/// nothing on the other end could play it as this app does.
 fn connect_entry<O>(entry: &Entry<O>) -> Option<QueuedTrack> {
-    let id = entry.id()?.provider()?;
+    let track = &entry.track;
+    let (id, local) = match entry.id()? {
+        TrackId::Provider(id) => (id.clone(), None),
+        TrackId::Local(path) => {
+            let handoff = LocalHandoff {
+                title: track.name.clone(),
+                artist: track.artists.to_string(),
+                album: track.album.to_string(),
+                duration_ms: track.duration.as_millis() as u64,
+                file_name: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                size: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+            };
+            (handoff.id(), Some(handoff))
+        }
+        TrackId::Station(_) => return None,
+    };
     Some(QueuedTrack {
-        id: id.to_owned(),
+        id,
         uid: entry.uid.clone(),
         queued: entry.kind == QueueKind::Queued,
         suggested: entry.kind == QueueKind::Suggested,
         recommended: entry.recommended,
-        added_by: entry
-            .track
-            .meta
-            .added_by
-            .as_ref()
-            .map(|person| person.id.clone()),
+        added_by: track.meta.added_by.as_ref().map(|person| person.id.clone()),
+        local,
     })
 }
 

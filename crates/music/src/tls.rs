@@ -12,6 +12,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
+#[cfg(not(target_os = "android"))]
 use rustls_platform_verifier::Verifier;
 
 /// The setup reqwest would build for a client with its defaults, around the shared verifier.
@@ -33,6 +34,7 @@ static WEBSOCKET: LazyLock<Option<Arc<ClientConfig>>> = LazyLock::new(|| {
 });
 
 /// The platform verifier, made the first time a handshake needs it.
+#[cfg(not(target_os = "android"))]
 struct Roots {
     provider: Arc<CryptoProvider>,
     verifier: OnceLock<Result<Verifier, rustls::Error>>,
@@ -54,12 +56,13 @@ pub fn preconfigure(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
 }
 
 /// The shared TLS setup for a WebSocket, whose handshake needs HTTP/1.1. The certificates are
-/// checked by the system, since a phone keeps no root certificates in files. `None` leaves the
-/// caller to the setup of its own library.
+/// checked the same way the HTTP clients check them. `None` leaves the caller to the setup of
+/// its own library.
 pub fn websocket() -> Option<Arc<ClientConfig>> {
     WEBSOCKET.clone()
 }
 
+#[cfg(not(target_os = "android"))]
 impl Roots {
     fn verifier(&self) -> Result<&Verifier, rustls::Error> {
         self.verifier
@@ -69,12 +72,14 @@ impl Roots {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl fmt::Debug for Roots {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Roots").finish_non_exhaustive()
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl ServerCertVerifier for Roots {
     fn verify_server_cert(
         &self,
@@ -127,7 +132,29 @@ fn config() -> Option<ClientConfig> {
     let provider = CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()));
-    let roots = Arc::new(Roots {
+    // On Android the platform verifier runs in the Java heap and downloads a CRL per
+    // handshake; under library/artwork load that OOMs the 256MB heap and every TLS
+    // handshake fails. Verify against the bundled Mozilla roots in Rust instead.
+    #[cfg(target_os = "android")]
+    let verifier: Arc<dyn ServerCertVerifier> = {
+        let roots = rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        };
+        match rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider.clone(),
+        )
+        .build()
+        {
+            Ok(verifier) => verifier,
+            Err(error) => {
+                log::warn!("tls: cannot build webpki verifier: {error}");
+                return None;
+            }
+        }
+    };
+    #[cfg(not(target_os = "android"))]
+    let verifier: Arc<dyn ServerCertVerifier> = Arc::new(Roots {
         provider: provider.clone(),
         verifier: OnceLock::new(),
     });
@@ -136,7 +163,7 @@ fn config() -> Option<ClientConfig> {
         .inspect_err(|error| log::warn!("tls: cannot share one tls setup: {error}"))
         .ok()?
         .dangerous()
-        .with_custom_certificate_verifier(roots)
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Some(config)

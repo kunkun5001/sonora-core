@@ -156,7 +156,7 @@ impl Service for AudioScrobbler {
             .await
             .context("cannot listen for the scrobbling callback")?;
         let _listening = Listening::start();
-        open::that_in_background(authorize_url(self.authorize, &key));
+        music::open_browser(&authorize_url(self.authorize, &key));
 
         let token = token(listener).await?;
         let form = vec![

@@ -36,9 +36,9 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::Instant;
 
 use music::connect::{
-    Collection, Command, Connect, Device, DeviceKind, Elsewhere, Event, Mode, Naming, QueuedTrack,
-    RECENT_QUEUE_LIMIT as PREVIOUS, Repeat, Request as Input, Roster, Shuffle, Snapshot, Start,
-    UPCOMING_QUEUE_LIMIT as UPCOMING,
+    Collection, Command, Connect, Device, DeviceKind, Elsewhere, Event, LocalHandoff, Mode, Naming,
+    QueuedTrack, RECENT_QUEUE_LIMIT as PREVIOUS, Repeat, Request as Input, Roster, Shuffle,
+    Snapshot, Start, UPCOMING_QUEUE_LIMIT as UPCOMING,
 };
 
 const DEVICE_NAME: &str = "Sonora";
@@ -58,7 +58,9 @@ const SOLOIST_LIST: &str = "spotify:internal:queue";
 const DERIVED_UID: usize = 20;
 
 // Give playback time to apply a remote command before publishing its resulting state.
-const ACK_DELAY: Duration = Duration::from_millis(600);
+const ACK_DELAY: Duration = Duration::from_millis(200);
+/// How long an acknowledgement waits for the snapshot it reports, in ACK_DELAYs.
+const ACK_WAITS: u8 = 50;
 const RENAME_DELAY: Duration = Duration::from_millis(800);
 const OBSERVER_RETRY: Duration = Duration::from_secs(10);
 // Give cluster updates time to reflect a new local playback claim.
@@ -71,6 +73,14 @@ const TRANSFER_STATE_AGE: Duration = Duration::from_secs(2);
 const BACKOFF_FIRST: Duration = Duration::from_secs(2);
 const BACKOFF_LAST: Duration = Duration::from_secs(60);
 const TRANSIENT_PUT_RETRIES: u8 = 3;
+/// How often a playing device republishes its position, so a transfer built from the last
+/// published state starts near where the song actually is instead of extrapolating for minutes.
+const STATE_REFRESH: Duration = Duration::from_secs(30);
+/// Attempts for one transfer request before the failure is surfaced.
+const TRANSFER_ATTEMPTS: u8 = 3;
+/// Taken off a transferred position's extrapolated gap, so clock alignment
+/// error does not land playback ahead of where the sender stopped.
+const TRANSFER_BUFFER_MS: i64 = 500;
 
 /// Starts the worker, idle until device discovery is enabled.
 pub fn open(session: Session) -> Connect {
@@ -114,6 +124,8 @@ struct Worker {
     /// Command ID and sender echoed in the next state update.
     last_command: (u32, String),
     ack_at: Option<Instant>,
+    /// How many times the acknowledgement has waited for a snapshot.
+    ack_waits: u8,
     rename_at: Option<Instant>,
     playback: ClusterPlayback,
     pending: Option<PutStateReason>,
@@ -174,6 +186,7 @@ impl Worker {
             claimed_at: None,
             last_command: (0, String::new()),
             ack_at: None,
+            ack_waits: 0,
             rename_at: None,
             playback: ClusterPlayback::default(),
             pending: None,
@@ -187,6 +200,7 @@ impl Worker {
     async fn run(mut self, mut inputs: UnboundedReceiver<Input>) {
         loop {
             let put_at = self.put_at();
+            let refresh_at = self.refresh_at();
             tokio::select! {
                 input = inputs.recv() => {
                     let Some(input) = input else { break };
@@ -230,10 +244,24 @@ impl Worker {
                 }
                 () = wait_until(self.registration_retry) => self.refresh_roster().await,
                 () = wait_until(put_at) => self.flush().await,
+                () = wait_until(refresh_at) => {
+                    self.want_put(PutStateReason::PlayerStateChanged);
+                }
                 () = wait_until(self.ack_at) => {
-                    self.ack_at = None;
+                    // The acknowledgement echoes the command in a state
+                    // update. A receiver still loading the handed-over queue
+                    // has no snapshot to report yet; dropping the ack then
+                    // left the sender waiting, so keep asking until it lands.
                     if self.now.is_some() {
+                        self.ack_at = None;
+                        self.ack_waits = 0;
                         self.want_put(PutStateReason::PlayerStateChanged);
+                    } else if self.ack_waits < ACK_WAITS {
+                        self.ack_waits += 1;
+                        self.ack_at = Some(Instant::now() + ACK_DELAY);
+                    } else {
+                        self.ack_at = None;
+                        self.ack_waits = 0;
                     }
                 }
             }
@@ -299,16 +327,29 @@ impl Worker {
 
     /// Moves playback between Sonora and another Connect device.
     async fn transfer(&mut self, to: String) {
+        let mine = self.session.device_id().to_owned();
+        let active_here = self.active_since.is_some();
+        if self.playback.device() == to && !(active_here && to != mine) {
+            // The roster may be stale; refresh it instead of silently doing nothing,
+            // then carry on if the refresh says playback is not there after all.
+            // Playback active here while the roster names the target is stale by
+            // definition, so that press goes straight to the transfer: making the
+            // user press twice, once to refresh and once to move, is the bug.
+            self.refresh_roster().await;
+            if self.playback.device() == to {
+                return;
+            }
+        }
         if self.holder() == to {
             return;
         }
-        let mine = self.session.device_id().to_owned();
         // a Jam owns its queue, so it moves to Soloist as it stands
         let to = match self.mode == Mode::Observe && to == mine && self.session.in_jam() {
             true => self.soloist().await.unwrap_or(to),
             false => to,
         };
         if self.mode != Mode::Publish && (to == mine || self.playback.device().is_empty()) {
+            self.out.send(Event::TransferFailed(to)).ok();
             return;
         }
         let inbound = to == mine;
@@ -328,38 +369,81 @@ impl Worker {
                     .confirmed_transfer_state
                     .is_none_or(|sent| sent.elapsed() > TRANSFER_STATE_AGE))
         {
-            let cluster = match blocked {
-                true => None,
-                false => self.put(PutStateReason::PlayerStateChanged).await,
-            };
-            if blocked || self.confirmed_transfer_state.is_none() {
+            // Publish until Spotify's cluster confirms this device holds
+            // playback. The first cluster back often still names the previous
+            // holder, so one publish used to fail the press and the second
+            // press, publishing again, worked. Retry here instead, and if a
+            // state was confirmed before, move anyway: the target extrapolates
+            // the position from its timestamp.
+            let had_confirmed = self.confirmed_transfer_state.is_some();
+            let mut cluster = None;
+            let mut attempt = 0;
+            while !blocked && attempt < TRANSFER_ATTEMPTS {
+                attempt += 1;
+                cluster = self.put(PutStateReason::PlayerStateChanged).await;
+                // One publish refreshes the state the target starts from, so
+                // with an earlier confirmation on record there is nothing to
+                // wait for; only a never-confirmed state retries.
+                if self.confirmed_transfer_state.is_some() || had_confirmed {
+                    break;
+                }
+                if attempt < TRANSFER_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(400 * u64::from(attempt))).await;
+                }
+            }
+            if !had_confirmed && self.confirmed_transfer_state.is_none() {
+                // A device that sat paused for long is no longer named the
+                // active one and its claim is refused, so the transfer is
+                // never confirmed; start this app's queue on the target with
+                // a play command instead, when the publish reached Spotify.
                 match (cluster, self.now.clone()) {
                     (Some(_), Some(now)) => self.hand_over(&to, &now).await,
-                    _ => log::warn!(
-                        "connect: cannot move playback without confirmation of the current state"
-                    ),
+                    _ => {
+                        log::warn!(
+                            "connect: cannot move playback without confirmation of the current state"
+                        );
+                        self.out.send(Event::TransferFailed(to)).ok();
+                    }
                 }
                 return;
             }
         }
-        // Keep Dealer responsive while Spotify waits for the transfer acknowledgement.
-        if inbound {
-            let session = self.session.clone();
-            tokio::spawn(async move {
-                if let Err(error) = move_playback(&session, &from, &to).await {
-                    log::warn!("connect: cannot move playback here: {error}");
+        // Keep Dealer responsive while Spotify waits for the transfer
+        // acknowledgement, whichever way playback moves. The transfer request
+        // only answers once the target has taken playback and reported it,
+        // and Spotify may ask this device things over Dealer meanwhile;
+        // awaiting it here froze the loop that answers, so a Sonora-to-Sonora
+        // transfer hung in its loading state while either side worked with
+        // the official app, which never blocks its Dealer.
+        if from == mine && !inbound {
+            self.claimed_at = None;
+            self.confirmed_transfer_state = None;
+        }
+        let session = self.session.clone();
+        let out = self.out.clone();
+        tokio::spawn(async move {
+            // A target that is briefly unreachable (Dealer reconnecting, the app frozen in
+            // the background) often takes the transfer on a second attempt; only surface
+            // the failure once every attempt has failed.
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match move_playback(&session, &from, &to).await {
+                    Ok(()) => break,
+                    Err(error) if attempt < TRANSFER_ATTEMPTS => {
+                        log::warn!(
+                            "connect: cannot move playback (attempt {attempt}), retrying: {error}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    }
+                    Err(error) => {
+                        log::warn!("connect: cannot move playback: {error}");
+                        out.send(Event::TransferFailed(to)).ok();
+                        break;
+                    }
                 }
-            });
-            return;
-        }
-        match move_playback(&self.session, &from, &to).await {
-            Ok(()) if from == mine => {
-                self.claimed_at = None;
-                self.confirmed_transfer_state = None;
             }
-            Ok(()) => {}
-            Err(error) => log::warn!("connect: cannot move playback: {error}"),
-        }
+        });
     }
 
     /// Starts this app's queue on another device with a play command. Spotify stops naming a
@@ -692,6 +776,21 @@ impl Worker {
         Some(self.backoff.map_or(at, |(limit, _)| at.max(limit)))
     }
 
+    /// When the playing position is next republished, if this device has playback and no
+    /// update is already on its way.
+    fn refresh_at(&self) -> Option<Instant> {
+        let playing = self.mode == Mode::Publish
+            && self.dealer_ready()
+            && self.active_since.is_some()
+            && self.pending.is_none()
+            && self.backoff.is_none()
+            && self.now.as_ref().is_some_and(|now| now.playing);
+        playing.then(|| {
+            self.last_put
+                .map_or_else(Instant::now, |sent| sent + STATE_REFRESH)
+        })
+    }
+
     async fn flush(&mut self) {
         let Some(reason) = self.pending.take() else {
             return;
@@ -803,6 +902,7 @@ impl Worker {
     fn playback_context(&self, now: &Snapshot, track: &QueuedTrack) -> (String, bool) {
         match shared(now) {
             Some(context) => (collection_uri(context, self.session.username()), false),
+            None if track.local.is_some() => (format!("spotify:{}", track.id), true),
             None => (track_uri(&track.id), true),
         }
     }
@@ -831,6 +931,12 @@ impl Worker {
                 track.suggested,
                 track.added_by.as_deref(),
             );
+            // A local file is named the way Spotify names its own local files, and
+            // carries the names another Sonora matches its own library by.
+            if track.id.starts_with("local:") {
+                provided.uri = format!("spotify:{}", track.id);
+            }
+            provided.metadata.extend(local_metadata(track));
             if track.recommended && !track.queued {
                 RECOMMENDED.clone_into(&mut provided.provider);
             }
@@ -1085,6 +1191,7 @@ impl Worker {
             self.out.send(Event::Command(command)).ok();
         }
         self.ack_at = Some(Instant::now() + ACK_DELAY);
+        self.ack_waits = 0;
     }
 
     /// Rejects a pending Play when its context read is superseded or the connection closes.
@@ -1104,6 +1211,7 @@ impl Worker {
             start.is_some_and(|start| self.out.send(Event::Command(Command::Start(start))).is_ok());
         reply.send(delivered);
         self.ack_at = Some(Instant::now() + ACK_DELAY);
+        self.ack_waits = 0;
     }
 
     /// How the queue shuffles after a play command that asked for `asked`. A phone names plain
@@ -1454,12 +1562,14 @@ async fn when_ready<T>(future: Option<impl Future<Output = T>>) -> T {
 
 /// Display name shown in the Connect device list.
 fn device_name(naming: &Naming) -> String {
-    let host = gethostname::gethostname();
-    let host = host.to_string_lossy();
+    // Android's hostname is "localhost"; the platform provider knows the
+    // name the user gave the device (or its model) instead.
+    let host = music::device_name()
+        .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
     let host = host.trim();
     match (naming, host) {
         (Naming::Custom(name), _) if !name.trim().is_empty() => name.trim().to_owned(),
-        (Naming::App, _) | (_, "") => DEVICE_NAME.to_owned(),
+        (Naming::App, _) | (_, "") | (_, "localhost") => DEVICE_NAME.to_owned(),
         (Naming::Computer, host) => host.to_owned(),
         (Naming::AppOnComputer | Naming::Custom(_), host) => format!("{DEVICE_NAME} ({host})"),
     }
@@ -1851,6 +1961,56 @@ fn track_id(uri: &str) -> Option<String> {
     uri_id(uri).map(str::to_owned)
 }
 
+/// What a local file's published entry carries so another Sonora can take it over: the
+/// song's names for matching its own library. The file itself is never transferred.
+fn local_metadata(track: &QueuedTrack) -> Vec<(String, String)> {
+    let Some(local) = &track.local else {
+        return Vec::new();
+    };
+    vec![
+        ("sonora_local".to_owned(), "1".to_owned()),
+        ("sonora_title".to_owned(), local.title.clone()),
+        ("sonora_artist".to_owned(), local.artist.clone()),
+        ("sonora_album".to_owned(), local.album.clone()),
+        (
+            "sonora_duration_ms".to_owned(),
+            local.duration_ms.to_string(),
+        ),
+        ("sonora_file_name".to_owned(), local.file_name.clone()),
+        ("sonora_size".to_owned(), local.size.to_string()),
+    ]
+}
+
+/// Reads a local handoff back from a published entry's metadata, falling back to what the
+/// local id itself names when the metadata did not survive.
+fn handoff_of(id: &str, metadata: &HashMap<String, String>) -> Option<LocalHandoff> {
+    let mut handoff = LocalHandoff::from_id(id)?;
+    let get = |key: &str| metadata.get(key).filter(|value| !value.is_empty()).cloned();
+    if let Some(title) = get("sonora_title") {
+        handoff.title = title;
+    }
+    if let Some(artist) = get("sonora_artist") {
+        handoff.artist = artist;
+    }
+    if let Some(album) = get("sonora_album") {
+        handoff.album = album;
+    }
+    if let Some(duration) = get("sonora_duration_ms").and_then(|v| v.parse().ok()) {
+        handoff.duration_ms = duration;
+    }
+    handoff.file_name = get("sonora_file_name").unwrap_or_default();
+    handoff.size = get("sonora_size").and_then(|v| v.parse().ok()).unwrap_or(0);
+    Some(handoff)
+}
+
+/// The queue id an entry names: a catalogue id, or a local file's `local:…` id.
+fn entry_id(uri: &str) -> Option<String> {
+    if let Some(local) = uri.strip_prefix("spotify:local:") {
+        return Some(format!("local:{local}"));
+    }
+    uri_id(uri).map(str::to_owned)
+}
+
 /// Reads the queue entries Spotify shows, with contributor attribution when available.
 fn listed(tracks: &[ProvidedTrack], limit: usize) -> Vec<QueuedTrack> {
     tracks
@@ -1863,8 +2023,13 @@ fn listed(tracks: &[ProvidedTrack], limit: usize) -> Vec<QueuedTrack> {
 
 /// Retains occurrence provenance alongside the catalogue ID used for display.
 fn listed_track(track: &ProvidedTrack) -> Option<QueuedTrack> {
+    let id = match track.track_id() {
+        Some(id) => id.to_owned(),
+        None => entry_id(&track.uri)?,
+    };
     Some(QueuedTrack {
-        id: track.track_id()?.to_owned(),
+        local: handoff_of(&id, &track.metadata),
+        id,
         uid: track.uid.clone(),
         queued: track.is_queued(),
         suggested: track.provider == "autoplay",
@@ -1875,7 +2040,12 @@ fn listed_track(track: &ProvidedTrack) -> Option<QueuedTrack> {
 
 /// Retains Spotify's occurrence UID when reconstructing a local queue from context rows.
 fn context_entry(track: &ContextTrack, queued: bool) -> Option<QueuedTrack> {
-    let mut entry = QueuedTrack::new(track.track_id()?.into_owned(), queued);
+    let id = match track.track_id() {
+        Some(id) => id.into_owned(),
+        None => entry_id(track.uri.as_deref()?)?,
+    };
+    let mut entry = QueuedTrack::new(id.clone(), queued);
+    entry.local = handoff_of(&id, &track.metadata);
     entry.uid = track.uid.clone().unwrap_or_default();
     entry.recommended = !queued && smart::recommended(track);
     Some(entry)
@@ -2047,11 +2217,23 @@ fn started_by_transfer(state: TransferState, now: i64, remote: Option<&Snapshot>
     snapshot.position = playback.position_at_timestamp_ms.map_or_else(
         || snapshot.live_position(),
         |position| {
+            // The sender only republishes on changes, so its timestamp can be minutes
+            // old; extrapolate the whole gap (bounded by the track length below) rather
+            // than resuming where the song was a minute ago. A small buffer comes off
+            // the gap: both clocks are aligned to Spotify's through a network round
+            // trip, and the sender stops when the transfer starts, so the full gap
+            // lands audibly ahead of where it stopped.
             let elapsed = playback
                 .timestamp_ms
                 .filter(|_| playing)
-                .map_or(0, |stamp| now.saturating_sub(stamp).clamp(0, 60_000));
-            Duration::from_millis(position.max(0) as u64 + elapsed as u64)
+                .map_or(0, |stamp| {
+                    (now.saturating_sub(stamp) - TRANSFER_BUFFER_MS).clamp(0, 6 * 60 * 60 * 1000)
+                });
+            let at = Duration::from_millis(position.max(0) as u64 + elapsed as u64);
+            match snapshot.duration.is_zero() {
+                true => at,
+                false => at.min(snapshot.duration),
+            }
         },
     );
     snapshot.playing = playing;

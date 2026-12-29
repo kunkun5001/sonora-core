@@ -283,6 +283,26 @@ impl Vault {
         }
     }
 
+    /// Removes every sealed track, downloads and cache alike, for when the master key they
+    /// were sealed under is gone and none of them can ever open again. Plain downloads need
+    /// no key and stay.
+    pub fn forget_sealed(&self) {
+        self.forget();
+        let mut removed = 0usize;
+        for shelf in fs::read_dir(&self.pinned).into_iter().flatten().flatten() {
+            for item in fs::read_dir(shelf.path()).into_iter().flatten().flatten() {
+                if sealed_name(&item.file_name().to_string_lossy())
+                    && fs::remove_file(item.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            log::info!("vault: removed {removed} sealed downloads whose key is gone");
+        }
+    }
+
     fn base(&self, place: Place) -> &Path {
         match place {
             Place::Cache => &self.root,
@@ -470,6 +490,20 @@ impl Shelf {
     /// the file itself.
     pub fn open_pinned(&self, id: &str) -> Option<(Vec<u8>, StoredReader)> {
         let kept = self.find_download(id)?;
+        Some((kept.facts, kept.source.into_reader(kept.length)))
+    }
+
+    /// The kept copy of track `id` as `variant` describes it, a download first and then the
+    /// cached copy of one that played, ready to be read anywhere in it. Unlike
+    /// [`find`](Self::find) it neither waits for the vault to unlock nor promotes a cached
+    /// copy a download is wanted for, so it suits a reader that only looks, as a waveform
+    /// reader does.
+    pub fn open_kept(&self, id: &str, variant: &str) -> Option<(Vec<u8>, StoredReader)> {
+        if let Some(kept) = self.find_download(id) {
+            return Some((kept.facts, kept.source.into_reader(kept.length)));
+        }
+        let prk = self.vault.keys.get()?;
+        let kept = self.find_in(prk, Place::Cache, id, variant)?;
         Some((kept.facts, kept.source.into_reader(kept.length)))
     }
 
