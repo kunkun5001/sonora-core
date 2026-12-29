@@ -18,6 +18,7 @@ futures.workspace = true
 image.workspace = true
 jiff.workspace = true
 log.workspace = true
+open.workspace = true
 percent-encoding.workspace = true
 reqwest.workspace = true
 ring.workspace = true
@@ -29,6 +30,9 @@ sound.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 widevine.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+webpki-roots.workspace = true
 
 [lints]
 workspace = true

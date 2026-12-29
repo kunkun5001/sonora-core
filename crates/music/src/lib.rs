@@ -38,6 +38,7 @@ pub use track_id::TrackId;
 pub mod trouble;
 pub mod universal;
 pub mod vault;
+pub mod waveform;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,7 @@ pub use smart::{
 };
 pub use sound::audio::Meter;
 pub use sound::equalizer::{self, Equalizer};
+pub use sound::mix::Curve as TransitionCurve;
 pub use sound::output::{self, Server as SoundServer, missing_bridge};
 pub use sound::spectrum::{Analyzer, Level, Listening, Spectrum, Watch};
 
@@ -701,6 +703,37 @@ pub struct Tuning {
     pub ask: Ask,
 }
 
+/// How one track joins the next when the join is mixed rather than gapless: the
+/// outgoing track fades over `fade` ending `end_trim` before its end, the incoming
+/// one starts at `start_offset` and fades in over the same span, and each side
+/// carries its own level adjustment through the fade. A pair's mix transition and
+/// the always-on crossfade are both this, differing only in where the values came
+/// from. Only Sonora's own engine mixes; another player ignores a plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transition {
+    pub fade: Duration,
+    pub curve: TransitionCurve,
+    pub start_offset: Duration,
+    pub end_trim: Duration,
+    pub from_gain_db: f32,
+    pub to_gain_db: f32,
+}
+
+impl Transition {
+    /// A plain crossfade of `fade`, equal-power, from the start of the next track
+    /// to the end of this one, at neither side's adjusted level.
+    pub fn crossfade(fade: Duration) -> Self {
+        Self {
+            fade,
+            curve: TransitionCurve::EqualPower,
+            start_offset: Duration::ZERO,
+            end_trim: Duration::ZERO,
+            from_gain_db: 0.0,
+            to_gain_db: 0.0,
+        }
+    }
+}
+
 /// What a track is fetched at. The engine hands it to every fetch, so a change reaches the
 /// next track fetched and leaves the ones already fetched as they are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -947,6 +980,26 @@ pub enum PlaybackEvent {
     Ended {
         id: Option<TrackId>,
     },
+    /// A mixed join has started sounding: `from` is fading into `to`, which
+    /// is heard from `at` while `from` stands at `from_at`, over `fade`.
+    /// Sent where the fade is heard, not where the decoder began it, so the
+    /// player can show `to` from here and meet the ordinary `Ended` and
+    /// `Playing` when the fade completes. Only Sonora's own engine mixes, so
+    /// only it sends this.
+    MixStarted {
+        from: TrackId,
+        to: TrackId,
+        at: Duration,
+        from_at: Duration,
+        fade: Duration,
+    },
+    /// Fetching `id` ahead failed, or what was fetched broke before it could
+    /// join. Nothing that is playing is affected; the app may ask again, and
+    /// a join that never lines up falls back to loading the track at the end
+    /// of the one before it.
+    PreloadFailed {
+        id: TrackId,
+    },
     /// The engine went back from `id` to the track before it, as another app of the service
     /// asked. That track already plays, and the queue steps back to it.
     SteppedBack {
@@ -1005,7 +1058,10 @@ impl PlaybackEvent {
             | Self::SteppedBack { id }
             | Self::Unavailable { id, .. }
             | Self::Throttled { id } => id.as_ref(),
-            Self::Signal { id, .. } => Some(id),
+            Self::Signal { id, .. } | Self::PreloadFailed { id } => Some(id),
+            // the track still playing, so the event reaches the app that
+            // shows it rather than reading as news about another track
+            Self::MixStarted { from, .. } => Some(from),
             _ => None,
         }
     }
@@ -1024,6 +1080,28 @@ pub trait Player: Send + Sync {
     /// Fetches a track ahead of time so a later `load` starts at once. `segue` marks the next
     /// queue item, which a gapless engine may already line up behind the current one.
     fn preload(&self, track_id: &TrackId, segue: bool) -> Result<()>;
+
+    /// [`preload`](Self::preload), with how the track joins the current one when it
+    /// follows it naturally: mixed under `transition`, or gapless when there is
+    /// none. The plan is for this adjacency alone, so a load of the track the
+    /// listener asked for, a skip included, drops it and starts the track plainly.
+    /// A player that cannot mix ignores the plan and preloads as usual.
+    fn preload_transition(
+        &self,
+        track_id: &TrackId,
+        segue: bool,
+        _transition: Option<Transition>,
+    ) -> Result<()> {
+        self.preload(track_id, segue)
+    }
+
+    /// Whether this player mixes a join under a [`Transition`] plan, as
+    /// Sonora's own engine does. A player that sounds through a program of
+    /// its own, as Soloist does, cannot, and a mix preview is refused there
+    /// rather than played unmixed.
+    fn mixes(&self) -> bool {
+        false
+    }
 
     /// Takes back what `preload` lined up behind the current track, as when a change of repeat
     /// altered what follows it. It is not heard after this unless it is loaded or lined up again,
@@ -1402,6 +1480,91 @@ pub enum SignInPrompt {
 }
 
 pub type PromptSink = Arc<dyn Fn(SignInPrompt) + Send + Sync>;
+
+/// Platform hook for opening a URL in the system browser, registered by the
+/// Android entry point (`gpui_android`). This crate cannot depend on the
+/// platform crate, so the platform registers its in-process ACTION_VIEW
+/// intent bridge here instead. Shelling out to `/system/bin/am` does not
+/// work: Horizon OS denies it (`package=com.android.shell does not belong
+/// to uid=...`), so the browser never opens and OAuth waits forever.
+static BROWSER_OPENER: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Registers the platform browser opener. Called once at startup on Android.
+pub fn set_browser_opener(opener: fn(&str)) {
+    let _ = BROWSER_OPENER.set(opener);
+}
+
+static APP_RETURNER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static DEVICE_NAME_PROVIDER: std::sync::OnceLock<fn() -> Option<String>> =
+    std::sync::OnceLock::new();
+
+/// Registers the platform device-name provider. Called once at startup on
+/// Android, where the hostname is just "localhost" and Connect would list the
+/// phone under that name.
+pub fn set_device_name_provider(provider: fn() -> Option<String>) {
+    let _ = DEVICE_NAME_PROVIDER.set(provider);
+}
+
+/// The pseudo-folder stored in the local folder list for the device's whole
+/// music library (Android MediaStore). It is not a real path: the local
+/// provider expands it through [`media_audio_files`] at scan time, so the
+/// library follows the device index without copying anything.
+pub const MEDIA_STORE_ROOT: &str = "mediastore:audio";
+
+static MEDIA_AUDIO_LISTER: std::sync::OnceLock<fn() -> Vec<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+/// Registers the platform MediaStore lister. Called once at startup on Android.
+pub fn set_media_audio_lister(lister: fn() -> Vec<std::path::PathBuf>) {
+    let _ = MEDIA_AUDIO_LISTER.set(lister);
+}
+
+/// Every audio file the platform media index knows, as real paths the local
+/// provider can open in place. Empty off Android or without permission.
+pub fn media_audio_files() -> Vec<std::path::PathBuf> {
+    MEDIA_AUDIO_LISTER
+        .get()
+        .map(|lister| lister())
+        .unwrap_or_default()
+}
+
+/// The name this device goes by to other devices, when the platform knows a
+/// better one than the hostname.
+pub fn device_name() -> Option<String> {
+    DEVICE_NAME_PROVIDER
+        .get()
+        .and_then(|provider| provider())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "localhost")
+}
+
+/// Registers the platform hook that brings the app back to the front after a
+/// browser sign-in redirect lands. Called once at startup on Android.
+pub fn set_app_returner(returner: fn()) {
+    let _ = APP_RETURNER.set(returner);
+}
+
+/// Brings the app to the front after a browser sign-in finishes, so the user
+/// does not have to switch back from the browser's blank redirect page by hand.
+pub fn return_to_app() {
+    #[cfg(target_os = "android")]
+    if let Some(returner) = APP_RETURNER.get() {
+        returner();
+    }
+}
+
+/// Opens a sign-in page in the system browser.
+pub fn open_browser(url: &str) {
+    #[cfg(target_os = "android")]
+    {
+        match BROWSER_OPENER.get() {
+            Some(opener) => opener(url),
+            None => log::warn!("cannot open browser for sign-in: no platform opener registered"),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    open::that_in_background(url);
+}
 pub type InputSource = tokio::sync::mpsc::UnboundedReceiver<String>;
 
 /// One page of a listing that arrives in pieces. `total` is how long the whole listing will
