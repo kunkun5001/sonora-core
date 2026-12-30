@@ -705,8 +705,11 @@ pub struct Tuning {
 
 /// How one track joins the next when the join is mixed rather than gapless: the
 /// outgoing track fades over `fade` ending `end_trim` before its end, the incoming
-/// one starts at `start_offset` and fades in over the same span, and each side
-/// carries its own level adjustment through the fade. A pair's mix transition and
+/// one starts at `start_offset` and fades in over the same span, each side
+/// carries its own level adjustment through the fade, and the incoming one
+/// may play at `to_speed` times its own tempo through the fade so its beats
+/// land on the outgoing track's, settling back to its own tempo where it
+/// takes over. A pair's mix transition and
 /// the always-on crossfade are both this, differing only in where the values came
 /// from. Only Sonora's own engine mixes; another player ignores a plan.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -717,6 +720,12 @@ pub struct Transition {
     pub end_trim: Duration,
     pub from_gain_db: f32,
     pub to_gain_db: f32,
+    /// The incoming track's playback speed through the fade, as a ratio of
+    /// its own tempo: 1.0 is its own tempo, above is faster and higher,
+    /// below slower and lower, the way a turntable's speed control moves
+    /// both together. It holds only while the fade mixes; where the
+    /// incoming track takes over it plays at its own tempo again.
+    pub to_speed: f32,
 }
 
 impl Transition {
@@ -730,6 +739,7 @@ impl Transition {
             end_trim: Duration::ZERO,
             from_gain_db: 0.0,
             to_gain_db: 0.0,
+            to_speed: 1.0,
         }
     }
 }

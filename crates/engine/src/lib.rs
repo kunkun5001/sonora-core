@@ -1526,6 +1526,24 @@ fn gain_of(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+/// The speed a plan asks the incoming track to play at through the fade,
+/// as a ratio a converter can be built for. A plan naming no speed, or one
+/// that is not a tempo at all, plays the incoming track as it stands.
+fn plan_speed(plan: &Transition) -> f32 {
+    match plan.to_speed.is_finite() && plan.to_speed > 0.0 {
+        true => plan.to_speed,
+        false => 1.0,
+    }
+}
+
+/// How far into the incoming track a fade of `done` frames at `rate` has
+/// carried it, at `speed` times its own tempo: the fade sounds for
+/// `done / rate` seconds and the track runs `speed` times that far through
+/// itself in them.
+fn faded_into(done: u64, rate: u32, speed: f32) -> Duration {
+    Duration::from_secs_f64(done as f64 * f64::from(speed) / f64::from(rate.max(1)))
+}
+
 /// Starts a transition into the track lined up behind `current` when its end is
 /// a fade and a trim away, or answers `None` and leaves the gapless join to
 /// happen as before: no plan lined up with the track, no length known, the end
@@ -1573,10 +1591,13 @@ fn maybe_start_transition<F: Fetch>(
         *queued = Some((id, loaded, Some(plan)));
         return None;
     };
+    let speed = plan_speed(&plan);
     let mut total = fade.min(remaining);
     if let Some(length) = incoming.length {
+        // at `speed` the incoming track runs through itself that much
+        // faster than the fade sounds, so it holds a shorter fade
         let left = length.saturating_sub(incoming.base);
-        total = total.min((left.as_secs_f64() * rate) as u64);
+        total = total.min((left.as_secs_f64() * rate / f64::from(speed)) as u64);
     }
     // a fade the incoming track is too short to hold, or that the outgoing one
     // has already run past, joins gaplessly instead; a zero fade is a plain cut
@@ -1592,9 +1613,12 @@ fn maybe_start_transition<F: Fetch>(
         *queued = Some((incoming.id, incoming.loaded, Some(plan)));
         return None;
     }
-    let converter = match incoming.rate == current.rate {
+    // the incoming track is converted when its rate is not the current
+    // track's, and also when the plan bends its tempo to the outgoing
+    // track's, which is the same conversion at the same rate
+    let converter = match incoming.rate == current.rate && speed == 1.0 {
         true => None,
-        false => match Converter::new(current.rate) {
+        false => match Converter::new(current.rate, speed) {
             Some(converter) => Some(converter),
             None => {
                 *queued = Some((incoming.id, incoming.loaded, Some(plan)));
@@ -1603,7 +1627,7 @@ fn maybe_start_transition<F: Fetch>(
         },
     };
     log::info!(
-        "playback: transition {} -> {} over {:.1}s",
+        "playback: transition {} -> {} over {:.1}s at {speed:.3}x",
         logged(&current.id),
         logged(&incoming.id),
         total as f64 / rate
@@ -1670,6 +1694,7 @@ fn complete_transition<F: Fetch>(
         let settle = (SETTLE.as_secs_f64() * f64::from(ended.rate.max(1))) as u64;
         incoming.fade_in = Some((left_at, 0, settle.max(1)));
     }
+    let tail_frames = (tail.len() / usize::from(tail_channels).max(1)) as u64;
     if !tail.is_empty() {
         if let Some((gain, start, total)) = incoming.fade_in {
             let frames = (tail.len() / usize::from(tail_channels).max(1)) as u64;
@@ -1683,8 +1708,16 @@ fn complete_transition<F: Fetch>(
             *written += paced.write(chunk)? as u64;
         }
     }
+    // the fade carried the incoming track `speed` times as far through
+    // itself as it sounded, and the converter tail queued ahead of its own
+    // packets runs at that speed too while the packets behind it do not:
+    // folding the tail's share into the base leaves the position exact
+    // where the tail ends and the track plays on at its own tempo, which
+    // is where it is reported from
+    let speed = plan_speed(&held.plan);
+    let carried = held.done as f64 * f64::from(speed) + tail_frames as f64 * f64::from(speed - 1.0);
     incoming.base =
-        incoming.base + Duration::from_secs_f64(held.done as f64 / f64::from(ended.rate.max(1)));
+        incoming.base + Duration::from_secs_f64((carried / f64::from(ended.rate.max(1))).max(0.0));
     incoming.offset = at;
     let next = Some((
         incoming.id.clone(),
@@ -2846,6 +2879,31 @@ mod tests {
 
     fn measured(lufs: f32, peak: Option<f32>) -> Option<Loudness> {
         Some(Loudness { lufs, peak })
+    }
+
+    #[test]
+    fn a_fade_at_a_speed_carries_the_incoming_track_that_far() {
+        // ten seconds of fade at 48 kHz, a twentieth faster, is ten and a
+        // half seconds into the incoming track
+        for (speed, millis) in [(1.05, 10_500), (1.0, 10_000), (0.95, 9_500)] {
+            let carried = faded_into(480_000, 48_000, speed);
+            assert!(
+                carried.abs_diff(Duration::from_millis(millis)) < Duration::from_micros(10),
+                "{speed}: {carried:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plan_without_a_tempo_plays_the_incoming_track_as_it_stands() {
+        let mut plan = Transition::crossfade(Duration::from_secs(5));
+        assert_eq!(plan_speed(&plan), 1.0);
+        plan.to_speed = 1.04;
+        assert_eq!(plan_speed(&plan), 1.04);
+        for speed in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            plan.to_speed = speed;
+            assert_eq!(plan_speed(&plan), 1.0, "{speed}");
+        }
     }
 
     #[test]
