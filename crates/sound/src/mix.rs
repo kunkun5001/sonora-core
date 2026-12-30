@@ -169,7 +169,8 @@ fn channel_sample(
 }
 
 /// Converts one track's samples to the rate another track is written at, for the
-/// length of a transition. The converter holds some audio back, so the caller
+/// length of a transition, and at `speed` times its own tempo when the join
+/// asks for that: faster and higher, or slower and lower, together. The converter holds some audio back, so the caller
 /// feeds it ahead of what it pulls; `finish` lets the held tail out once the
 /// transition ends, and what it returns is the audio between the fade's end and
 /// where the decoder had reached, so nothing is skipped or repeated.
@@ -182,12 +183,18 @@ pub struct Converter {
 }
 
 impl Converter {
-    /// A converter to `target_rate`. `None` when the resampler refuses the rate.
-    pub fn new(target_rate: u32) -> Option<Self> {
+    /// A converter to `target_rate`, playing what it is fed at `speed` times
+    /// its own tempo. `None` when the resampler refuses the rate or the speed
+    /// is not a tempo at all. The speed is kept as a nearby fraction with
+    /// small terms, so the resampler's chunks stay a streaming size; the
+    /// error that leaves is far under anything a beat could be heard by.
+    pub fn new(target_rate: u32, speed: f32) -> Option<Self> {
+        let speed = ardftsrc::Speed::approximate(f64::from(speed), 512).ok()?;
         let config = ardftsrc::PRESET_GOOD
             .with_input_rate(target_rate as usize)
             .with_output_rate(target_rate as usize)
-            .with_channels(2);
+            .with_channels(2)
+            .with_speed(speed);
         Some(Self {
             resampler: RealtimeResampler::new(config).ok()?,
             target_rate,
@@ -341,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_converter_hands_back_what_it_was_fed() {
-        let mut converter = Converter::new(48_000).unwrap();
+        let mut converter = Converter::new(48_000, 1.0).unwrap();
         // a second of stereo at 44.1 kHz, fed in chunks as a decoder would
         let fed: Vec<f32> = (0..44_100 * 2).map(|i| (i as f32 * 0.01).sin()).collect();
         for chunk in fed.chunks(4096 * 2) {
@@ -355,5 +362,30 @@ mod tests {
         // a second at 48 kHz stereo, give or take the resampler's edge handling
         let frames = pulled.len() / 2;
         assert!((47_000..=49_000).contains(&frames), "{frames} frames");
+    }
+
+    #[test]
+    fn a_converter_at_a_speed_hands_back_that_much_less_or_more() {
+        // a second of stereo at 48 kHz, played a twentieth faster and slower
+        for (speed, low, high) in [(1.05, 44_000, 47_500), (0.95, 49_000, 52_000)] {
+            let mut converter = Converter::new(48_000, speed).unwrap();
+            let fed: Vec<f32> = (0..48_000 * 2).map(|i| (i as f32 * 0.01).sin()).collect();
+            for chunk in fed.chunks(4096 * 2) {
+                converter.push(chunk, 2, 48_000);
+            }
+            let mut pulled = Vec::new();
+            while let Some(samples) = converter.pull(4096) {
+                pulled.extend(samples);
+            }
+            pulled.extend(converter.finish());
+            let frames = pulled.len() / 2;
+            assert!((low..=high).contains(&frames), "{speed}: {frames} frames");
+        }
+    }
+
+    #[test]
+    fn a_converter_refuses_a_speed_that_is_not_a_tempo() {
+        assert!(Converter::new(48_000, 0.0).is_none());
+        assert!(Converter::new(48_000, f32::NAN).is_none());
     }
 }
